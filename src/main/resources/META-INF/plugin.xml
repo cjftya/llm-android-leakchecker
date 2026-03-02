@@ -1,0 +1,30 @@
+<!-- Plugin Configuration File: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
+<idea-plugin>
+    <!-- Unique identifier of the plugin. It should be FQN, cannot be changed between the plugin versions. -->
+    <id>com.chat.localchat</id>
+
+    <!-- Public plugin name should be written in Title Case.
+         Guidelines: https://plugins.jetbrains.com/docs/marketplace/best-practices-for-listing.html#plugin-name -->
+    <name>LocalChat</name>
+
+    <description><![CDATA[
+    <b>Android Java Leak CSI</b>
+    <br>Gemma 기반의 지능형 메모리 릭 탐지 도구입니다.</br>
+]]></description>
+    <vendor></vendor>
+
+    <!-- Product and plugin compatibility requirements.
+         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-compatibility.html -->
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.java</depends>
+    <depends>org.jetbrains.android</depends>
+    <!-- Extensions defined by the plugin.
+         Read more: https://plugins.jetbrains.com/docs/intellij/plugin-extension-points.html -->
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="LeakChat"
+                    anchor="right"
+                    factoryClass="com.chat.localchat.MyToolWindowFactory"
+                    icon="AllIcons.Actions.Find" />
+    </extensions>
+</idea-plugin>
