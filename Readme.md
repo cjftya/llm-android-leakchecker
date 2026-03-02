@@ -8,8 +8,8 @@
      
 2. Setup Ollama for local model (gemma3)
    - create ModelFile
-     > FROM ./<model-file-name.gguf>
-   - 'ollama create <<-model-file-name->> -f Modelfile' in terminal
+     > FROM ./(model-file-name.gguf)
+   - 'ollama create (model-file-name) -f Modelfile' in terminal
    
 4. Start serve (ollama)
    - window (execute ollama app), linux ('ollam serve' in terminal)
