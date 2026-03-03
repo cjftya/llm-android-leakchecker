@@ -24,6 +24,7 @@ class ContextCollector(val model: String) {
     private val isDeepScan = model.contains("12b")
     private val summaryGenerator = ContextSummaryGenerator()
     private var chunkOutputListener: Consumer<String>? = null
+    private val investigatedTargets = mutableSetOf<String>()
 
     // [보완] SupervisorJob을 사용하여 개별 수사 작업 실패가 스코프 전체를 죽이지 않도록 설정
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -104,16 +105,29 @@ class ContextCollector(val model: String) {
         val project = element.project
 
         if (currentDepth == 1) {
+            investigatedTargets.clear()
             postChunk("\n📂 분석된 구조 기반으로 필요한 데이터를 수집하겠습니다...\n")
         }
 
+        val filteredSuspects = suspects.filter {
+            val name = it.asJsonObject.get("name").asString
+            !investigatedTargets.contains(name)
+        }
+
+        // 더 이상 새로 수사할 게 없다면 바로 판결로!
+        if (filteredSuspects.isEmpty() && currentDepth > 1) {
+            executePhase3(accumulatedEvidence.toString())
+            return
+        }
+
         // 1. 현재 지목된 용의자들에 대해 PSI 채증 수행 (ReadAction 내에서 실행)
-        suspects.forEach { suspectElement ->
+        filteredSuspects.forEach { suspectElement ->
             val suspect = suspectElement.asJsonObject
             val name = suspect.get("name").asString
             val type = suspect.get("request_type").asString
             val reason = suspect.get("reason").asString
 
+            investigatedTargets.add(name)
             postChunk("📍 해당 데이터를 분석 해보겠습니다... $name\n")
 
             val code = ReadAction.compute<String, Throwable> {
@@ -147,11 +161,19 @@ class ContextCollector(val model: String) {
                 decision.getAsJsonArray("new_suspects").size() > 0
             ) {
                 val nextSuspects = decision.getAsJsonArray("new_suspects")
-                val thought = decision.get("thought")?.asString ?: "추가 단서 발견"
-                postChunk("\n🔍 추가 데이터가 필요하여 수집을 다시 시작하곘습니다... $thought\n")
+                // AI가 준 다음 용의자들 중 '진짜 생소한' 녀석들만 골라내기
+                val validNextStep = JsonArray()
+                nextSuspects.forEach {
+                    if (!investigatedTargets.contains(it.asJsonObject.get("name").asString)) {
+                        validNextStep.add(it)
+                    }
+                }
 
-                executePhase2(nextSuspects, currentDepth + 1, accumulatedEvidence)
-                return
+                if (validNextStep.size() > 0) {
+                    postChunk("\n🔍 추가 데이터가 필요하여 수집을 다시 시작하곘습니다...\n")
+                    executePhase2(nextSuspects, currentDepth + 1, accumulatedEvidence)
+                    return
+                }
             } else {
                 postChunk("필요 없을 것 같습니다...\n")
             }
@@ -194,7 +216,7 @@ class ContextCollector(val model: String) {
     }
 
     private fun executePhase3(evidenceBundle: String) {
-        postChunk("\n⚖️ 최종 판결 도출 중 입니다...\n")
+        postChunk("\n⚖️ 분석 레포트를 작성 중 입니다...\n")
 
         scope.launch {
             val finalReport = StringBuilder()
