@@ -140,9 +140,20 @@ class ContextCollector(val model: String) {
                 }
             }
 
-            // 증거가 너무 길면 모델 컨텍스트 초과 방지를 위해 절단
-            val limit = if (isDeepScan) 2500 else 1000
-            val truncatedCode = if (code.length > limit) code.take(limit) + "\n...(중략)..." else code
+            val limit = if (isDeepScan) 15000 else 6000
+
+            val truncatedCode = if (code.length > limit) {
+                // 앞부분 40%(선언/초기화), 뒷부분 60%(해제 로직) 비율로 수집
+                val headLimit = (limit * 0.4).toInt()
+                val tailLimit = (limit * 0.6).toInt()
+
+                val head = code.take(headLimit)
+                val tail = code.takeLast(tailLimit)
+
+                "$head\n\n...[중간 생략: 비즈니스 로직 및 UI 설정]...\n\n$tail"
+            } else {
+                code
+            }
 
             accumulatedEvidence.append("\n--- Target: $name ($type) [Depth: $currentDepth] ---\n")
             accumulatedEvidence.append("Reason: $reason\n$truncatedCode\n")
@@ -171,11 +182,13 @@ class ContextCollector(val model: String) {
 
                 if (validNextStep.size() > 0) {
                     postChunk("\n🔍 추가 데이터가 필요하여 수집을 다시 시작하곘습니다...\n")
-                    executePhase2(nextSuspects, currentDepth + 1, accumulatedEvidence)
+                    executePhase2(validNextStep, currentDepth + 1, accumulatedEvidence)
                     return
+                } else {
+                    postChunk("\n필요 없을 것 같습니다...\n")
                 }
             } else {
-                postChunk("필요 없을 것 같습니다...\n")
+                postChunk("\n필요 없을 것 같습니다...\n")
             }
         }
 

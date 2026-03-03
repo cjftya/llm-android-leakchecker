@@ -35,7 +35,7 @@ object OllamaManager {
                 addProperty("temperature", 0.3)
                 addProperty("top_p", 0.9)
                 addProperty("repeat_penalty", 1.1)
-                addProperty("num_ctx", 65536)
+                addProperty("num_ctx", 32768)
             }
         }
 
