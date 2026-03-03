@@ -15,28 +15,37 @@ object OllamaManager {
         .connectTimeout(Duration.ofSeconds(30))
         .build()
 
-    suspend fun request(model: String, prompt: String, onChunkReceive: (String) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun request(
+        model: String,
+        systemPrompt: String,
+        userPrompt: String,
+        useJson: Boolean = false,
+        onChunkReceive: (String) -> Unit,
+        onComplete: ((String) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        val fullResponse = StringBuilder()
+
         val options = JsonObject().apply {
             if (model.contains("4b")) {
-                // [Gemma 3 4B: 엄격한 수사관 모드]
-                addProperty("temperature", 0.1)      // 창의성 억제, 지시 준수 강조
-                addProperty("top_p", 0.85)           // 답변 일관성 확보
-                addProperty("num_ctx", 24576)        // 24K 컨텍스트 (VRAM 효율)
-                addProperty("repeat_penalty", 1.2)   // 프롬프트 반복 출력 방지
+                addProperty("temperature", 0.1)
+                addProperty("top_p", 0.8)
+                addProperty("repeat_penalty", 1.3)
+                addProperty("num_ctx", 24576)
             } else {
-                // [Gemma 3 12B: 심층 분석관 모드]
-                addProperty("temperature", 0.3)      // 풍부한 아키텍처 조언 유도
-                addProperty("top_p", 0.95)           // 넓은 문맥 고려
-                addProperty("num_ctx", 65536)        // 64K 컨텍스트 (대형 클래스 분석)
-                addProperty("repeat_penalty", 1.1)   // 표준 반복 방지
+                addProperty("temperature", 0.3)
+                addProperty("top_p", 0.9)
+                addProperty("repeat_penalty", 1.1)
+                addProperty("num_ctx", 65536)
             }
         }
 
         val requestBody = JsonObject().apply {
             addProperty("model", model)
-            addProperty("prompt", prompt)
+            addProperty("system", systemPrompt)
+            addProperty("prompt", userPrompt)
+            if (useJson) addProperty("format", "json")
             addProperty("stream", true)
-            add("option", options)
+            add("options", options)
         }.toString()
 
         val request = HttpRequest.newBuilder()
@@ -47,15 +56,26 @@ object OllamaManager {
 
         try {
             val response = client.send(request, HttpResponse.BodyHandlers.ofLines())
+
             response.body().forEach { line ->
                 if (line.isNotBlank()) {
                     val jsonResponse = JsonParser.parseString(line).asJsonObject
-                    val content = jsonResponse.get("response").asString
-                    onChunkReceive(content)
+                    val content = jsonResponse.get("response")?.asString ?: ""
+                    val isDone = jsonResponse.get("done")?.asBoolean ?: false
+
+                    if (content.isNotEmpty()) {
+                        fullResponse.append(content)
+                        onChunkReceive(content)
+                    }
+
+                    if (isDone) return@forEach
                 }
             }
+            // [수정] 안전한 호출(Safe Call) 사용
+            onComplete?.invoke(fullResponse.toString())
         } catch (e: Exception) {
-            onChunkReceive("\n[Error: Ollama 서버 확인 필요] ${e.localizedMessage}")
+            val errorMsg = "\n[Error: Ollama 서버 확인 필요] ${e.localizedMessage}"
+            throw Exception(errorMsg)
         }
     }
 }

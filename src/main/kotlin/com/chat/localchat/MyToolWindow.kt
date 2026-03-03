@@ -1,24 +1,23 @@
 package com.chat.localchat
 
 import com.chat.localchat.util.ContextCollector
-import com.chat.localchat.util.OllamaManager
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.runReadAction
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
-import com.intellij.psi.*
-import com.intellij.psi.search.PsiShortNamesCache
+import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiElement
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.content.ContentFactory
 import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.launch
+import org.jetbrains.kotlin.psi.KtClass
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.event.KeyAdapter
@@ -27,6 +26,7 @@ import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.JProgressBar
+import javax.swing.text.DefaultCaret
 
 class MyToolWindowFactory : ToolWindowFactory {
 
@@ -41,7 +41,7 @@ class MyToolWindowFactory : ToolWindowFactory {
     }
 
     class MyToolWindow(private val project: Project) {
-        private val responseArea = JBTextArea("안드로이드 자바 릭 보안관 출동 준비 완료!").apply {
+        private val responseArea = JBTextArea("분석할 준비가 되었습니다...").apply {
             isEditable = false
             lineWrap = true
             wrapStyleWord = true
@@ -87,65 +87,67 @@ class MyToolWindowFactory : ToolWindowFactory {
 
         @OptIn(DelicateCoroutinesApi::class)
         private fun startAnalysis() {
-            val request = inputField.text.trim()
+            val classNameInput = inputField.text.trim()
             val model = modelSelector.selectedItem as String
-            val isDeepScan = model.contains("12b")
 
-            val editor = FileEditorManager.getInstance(project).selectedTextEditor
-            val currentFile = editor?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) }
+            // 1. UI 상태 초기화: 에디터 및 현재 파일 확보
+            val editor: Editor? = FileEditorManager.getInstance(project).selectedTextEditor
+            val psiFile = editor?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) }
 
-            responseArea.text = ""
+            if (psiFile == null) {
+                responseArea.text = "❌ 열려있는 에디터 파일을 찾을 수 없습니다..."
+                return
+            }
+
+            // 2. 분석 대상(PSI) 찾기
+            // 입력창이 비어있으면 커서 위치의 클래스, 입력되어 있으면 해당 이름의 클래스 검색
+            val targetElement: PsiElement? = if (classNameInput.isEmpty()) {
+                val elementAtCaret = psiFile.findElementAt(editor.caretModel.offset)
+                PsiTreeUtil.getParentOfType(elementAtCaret, KtClass::class.java, PsiClass::class.java)
+            } else {
+                // 파일 내에서 해당 이름의 클래스 찾기
+                PsiTreeUtil.findChildrenOfAnyType(psiFile, KtClass::class.java, PsiClass::class.java)
+                    .find { it.name == classNameInput }
+            }
+
+            if (targetElement == null) {
+                responseArea.text = "❌ '${classNameInput.ifEmpty { "현재 위치" }}'에서 클래스를 찾을 수 없습니다..."
+                return
+            }
+
+            // 3. UI 활성화/비활성화 제어
+            responseArea.text = "🕵️ 분석을 시작합니다... (모델: $model)\n"
             inputField.isEnabled = false
+            progressBar.isVisible = true
 
-            GlobalScope.launch(Dispatchers.Main) {
-                val targetClass = findTargetClass(request, currentFile)
-                if (targetClass == null) {
-                    responseArea.append("⚠️ 대상을 찾지 못했습니다. 클래스 이름을 쓰거나 파일을 열어주세요.")
-                    inputField.isEnabled = true
-                    return@launch
-                }
+            // responseArea의 스크롤을 항상 아래로 유지하도록 설정
+            val caret = responseArea.caret as DefaultCaret
+            caret.updatePolicy = DefaultCaret.ALWAYS_UPDATE
 
-                progressBar.isVisible = true
-                responseArea.append("🕵️ [${targetClass.name}] 분석 중... (Model: $model)\n")
+            // 4. ContextCollector 인스턴스 생성 및 실행
+            val contextCollector = ContextCollector(model)
 
-                val collector = ContextCollector(isDeepScan)
-                val mainCode = collector.extractMainCode(targetClass)
-                val relatedContext = collector.extractRelatedContext(targetClass)
+            contextCollector.init { chunk ->
+                // AI로부터 온 조각(Chunk)을 UI에 실시간 추가
+                responseArea.append(chunk)
 
-                val projectLanguage = runReadAction { targetClass.language.displayName }
-                val prompt = buildImprovedPrompt(mainCode, relatedContext, projectLanguage)
-//                responseArea.append(prompt)
-
-                OllamaManager.request(model, prompt) { chunk ->
+                // 분석 종료 문구가 포함되어 있으면 UI 복구
+                if (chunk.contains("[분석 종료]") || chunk.contains("분석을 종료합니다")) {
                     ApplicationManager.getApplication().invokeLater {
-                        responseArea.append(chunk)
-                        responseArea.caretPosition = responseArea.document.length
+                        inputField.isEnabled = true
+                        progressBar.isVisible = false
+                        contextCollector.dispose() // 리소스 해제
                     }
                 }
-                progressBar.isVisible = false
+            }
+
+            // 5. 실제 수사 실행
+            try {
+                contextCollector.execute(targetElement)
+            } catch (e: Exception) {
+                responseArea.append("\n❌ 시스템 에러가 발생하였습니다... ${e.message}")
                 inputField.isEnabled = true
-            }
-        }
-
-        private fun findTargetClass(request: String, currentFile: PsiFile?): PsiClass? = runReadAction {
-            // [1] 검색 범위를 '내 프로젝트 소스 코드'로 한정합니다.
-            val scope = com.intellij.psi.search.GlobalSearchScope.projectScope(project)
-            val className = Regex("([A-Z][a-zA-Z0-9.]+)").find(request)?.value ?: return@runReadAction null
-
-            // [2] 풀 경로(FQCN)로 찾기
-            if (className.contains(".")) {
-                return@runReadAction JavaPsiFacade.getInstance(project).findClass(className, scope)
-            }
-
-            // [3] 이름만으로 찾기
-            val classes = PsiShortNamesCache.getInstance(project).getClassesByName(className, scope)
-            return@runReadAction when {
-                classes.isEmpty() -> null
-                classes.size == 1 -> classes[0]
-                else -> {
-                    val currentPkg = (currentFile as? PsiClassOwner)?.packageName
-                    classes.find { it.qualifiedName?.startsWith(currentPkg ?: "") == true } ?: classes[0]
-                }
+                progressBar.isVisible = false
             }
         }
 
@@ -161,49 +163,5 @@ class MyToolWindowFactory : ToolWindowFactory {
         }
 
         fun getContent() = content
-
-        private fun buildImprovedPrompt(mainCode: String, relatedContext: String, lang: String): String {
-            return """
-# [SYSTEM INSTRUCTION]
-당신은 Android 메모리 성능 전문가입니다. 제공된 [$lang] 소스 코드와 연관 맥락 데이터를 바탕으로 **가비지 컬렉션(GC)을 방해하는 참조 사슬**을 정밀 분석하십시오.
-
-## [수사 핵심 지침: 리스너 및 비동기 작업]
-1. **등록/해제 쌍(Pair) 검증**: 다음의 라이프사이클 쌍이 적절히 지켜졌는지 확인하십시오.
-   - `onCreate` ↔ `onDestroy`
-   - `onStart` ↔ `onStop`
-   - `onResume` ↔ `onPause`
-   - `onViewCreated` ↔ `onDestroyView` (Fragment 전용)
-2. **비동기 작업 추적**: Coroutine의 `Job/Scope`, RxJava의 `Disposable`, `Timer`, `Thread`가 컴포넌트 소멸 시점에 `cancel()` 또는 `dispose()` 되었는지 '코드 바디'를 통해 증명하십시오.
-3. **내부 클래스 경계**: 비정적 내부 클래스(Java)나 `inner class`(Kotlin)가 외부 Activity/Fragment를 참조한 채로 비동기 콜백에 전달되는지 확인하십시오.
-
-## [분석 로직 (Chain of Thought)]
-1. **구현 방식 식별**: XML(ViewBinding/findViewById) 또는 Compose 여부를 먼저 파악하십시오.
-2. **수명 주기 대조**: UI 컴포넌트보다 오래 사는 객체(Singleton, Global Scope, Static)가 UI 참조를 유출시키는지 확인하십시오.
-3. **무죄 추정**: 외부 유출 경로가 없고 수명이 일치하는 일반 필드는 `null` 처리가 없어도 릭으로 판정하지 마십시오.
-
-# [ANALYSIS TARGET DATA]
----
-### 📄 1. Source Analysis (Main Class)
-$mainCode
-
----
-### 🔗 2. Context & Dependencies (Related Fields)
-$relatedContext
----
-
-# [OUTPUT FORMAT - STRICT]
-1. [🚨 Leak Risk Score]: (0-100 점수)
-2. [Identified Leak Points]: (필드명/리스너명 / 위치 / 구현 방식)
-3. [Detailed Reasoning]: 
-   - **참조 경로**: GC Root로부터 시작되는 예상 참조 사슬(Reference Chain) 기술.
-   - **논리적 근거**: 등록/해제 쌍 누락, 내부 클래스 참조, 혹은 비동기 작업 유출 근거 제시.
-4. [Best Solution]: (구조적 해결책 및 아키텍처 조언)
-5. [Simple Refactored Code]: (실제 수정된 [$lang] 코드 블록. 불필요한 null 처리 제외)
-
----
-수사를 시작합니다. 반드시 [$lang] 언어의 특성을 고려하여 한국어로 답변하십시오:
-[🚨 Leak Risk Score]: 
-""".trimIndent()
-        }
     }
 }

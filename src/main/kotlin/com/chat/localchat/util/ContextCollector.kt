@@ -1,169 +1,319 @@
 package com.chat.localchat.util
 
-import com.intellij.openapi.application.runReadAction
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.roots.ProjectFileIndex
-import com.intellij.psi.PsiClass
-import com.intellij.psi.PsiClassType
-import com.intellij.psi.PsiField
-import com.intellij.psi.PsiModifier
-import com.intellij.psi.search.searches.ClassInheritorsSearch
-import com.intellij.psi.util.InheritanceUtil
+import com.chat.localchat.util.OllamaManager
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.project.Project
+import com.intellij.psi.*
+import com.intellij.psi.search.FilenameIndex
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.searches.ReferencesSearch
+import com.intellij.psi.util.PsiTreeUtil
+import kotlinx.coroutines.*
+import org.jetbrains.kotlin.asJava.toLightClass
+import org.jetbrains.kotlin.psi.KtClass
+import java.util.function.Consumer
 
-class ContextCollector(private val isDeepScan: Boolean) {
+class ContextCollector(val model: String) {
 
-    fun extractMainCode(psiClass: PsiClass): String = runReadAction {
-        val summary = buildInheritanceSummary(psiClass)
+    private val MAX_FOLLOW_UP_DEPTH = 2
 
-        if (!isDeepScan) {
-            return@runReadAction "// [MODE: LEAN / OPTIMIZED]\n$summary"
-        } else {
-            val rawText = psiClass.containingFile.text
-            val cleanedCode = cleanCodeForAi(rawText)
-            return@runReadAction """
-                // [MODE: DEEP / FULL-SCAN]
-                $summary
-                
-                --- REFINED SOURCE CODE ---
-                $cleanedCode
-            """.trimIndent()
+    private val isDeepScan = model.contains("12b")
+    private val summaryGenerator = ContextSummaryGenerator()
+    private var chunkOutputListener: Consumer<String>? = null
+
+    // [보완] SupervisorJob을 사용하여 개별 수사 작업 실패가 스코프 전체를 죽이지 않도록 설정
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
+    // PSI 엘리먼트를 안전하게 보관하기 위한 스마트 포인터
+    private var smartPointer: SmartPsiElementPointer<PsiElement>? = null
+
+    fun init(chunkCallback: Consumer<String>) {
+        chunkOutputListener = chunkCallback
+    }
+
+    fun dispose() {
+        scope.cancel()
+        smartPointer = null
+    }
+
+    fun execute(element: PsiElement) {
+        if (!element.isValid) return
+        // 스마트 포인터 생성
+        smartPointer = SmartPointerManager.getInstance(element.project).createSmartPsiElementPointer(element)
+        executePhase1()
+    }
+
+    private fun postChunk(chunk: String) {
+        ApplicationManager.getApplication().invokeLater {
+            chunkOutputListener?.accept(chunk)
         }
     }
 
-    /**
-     * [성능 최적화 적용] 상속 계층 제한 및 작업 취소 체크 추가
-     */
-    private fun buildInheritanceSummary(psiClass: PsiClass): String {
-        val sb = StringBuilder("### 🚨 프로젝트 코드 집중 분석 (Framework 제외) ###\n")
+    private fun executePhase1() {
+        val element = smartPointer?.element ?: return
+        postChunk("\n🔍 구조를 분석 해보겠습니다...\n")
 
-        // 1. 프로젝트 내부 클래스들만 계층적으로 수집 (최대 깊이 제한 적용)
-        val projectHierarchy = mutableListOf<PsiClass>()
-        var current: PsiClass? = psiClass
-        var level = 0
-        val maxLevel = if (isDeepScan) 5 else 2
+        // 요약본 생성만 ReadAction에서 수행
+        val summary = ReadAction.compute<String, Throwable> { summaryGenerator.generate(element) }
 
-        while (current != null && level < maxLevel && isProjectClass(current)) {
-            ProgressManager.checkCanceled() // 작업 취소 대응
-            projectHierarchy.add(current)
-            current = current.superClass
-            level++
-        }
-
-        // 분석된 계층 출력 (예: BaseActivity -> MyActivity)
-        sb.append("1. 분석 범위: ").append(projectHierarchy.reversed().joinToString(" -> ") { it.name ?: "Unknown" })
-        if (current != null && !isProjectClass(current)) {
-            sb.append(" (상위 ${current.name} 부터는 Framework 영역으로 분석 제외)")
-        }
-        sb.append("\n")
-
-        // 2. 수집된 프로젝트 계층 내에서만 위험 필드 추출 (allFields 대신 순회)
-        sb.append("2. 감시 필드: ")
-        val projectFields = projectHierarchy.flatMap { it.fields.toList() }
-            .filter {
-                ProgressManager.checkCanceled()
-                isSuspiciousField(it)
-            }
-
-        val displayLimit = if (isDeepScan) 20 else 10
-        projectFields.distinctBy { it.name }.take(displayLimit).forEach {
-            sb.append("[!]${it.name}(in ${it.containingClass?.name}), ")
-        }
-        if (projectFields.isEmpty()) sb.append("없음")
-
-        // 3. 프로젝트 계층 내에서만 주요 메서드 추출 (allMethods 대신 순회)
-        sb.append("\n3. 탐지 메서드: ")
-        // 수정 제안
-        val targetMethods = listOf(
-            "onCreate", "onStart", "onResume",
-            "onPause", "onStop", "onDestroy",
-            "onDestroyView", "onCleared"
-        )
-        val projectMethods = projectHierarchy.flatMap { psiClass ->
-            psiClass.methods.filter { method ->
-                targetMethods.contains(method.name)
-            }
-        }
-        projectMethods.forEach { method ->
-            val className = method.containingClass?.name ?: "Unknown"
-            val bodyLimit = if (isDeepScan) 2000 else 800
-            val body = method.body?.text?.take(bodyLimit) ?: "{ // 구현부 없음 (super만 호출했을 가능성 높음) }"
-
-            sb.append("\n### [Method Implementation: $className.${method.name}()] ###\n")
-            sb.append("```kotlin\n")
-            sb.append("override fun ${method.name}() $body\n")
-            sb.append("```\n")
-        }
-
-        // 4. 자식 클래스 (Deep Scan 전용)
-        if (isDeepScan) {
-            val childrenCount = ClassInheritorsSearch.search(psiClass).findAll().size
-            if (childrenCount > 0) sb.append("\n4. 자식 클래스: ${childrenCount}개 감지")
-        }
-
-        return sb.toString()
-    }
-
-    /**
-     * [성능 최적화 적용] 연관 관계 분석 루프 내 작업 취소 체크
-     */
-    fun extractRelatedContext(psiClass: PsiClass): String = runReadAction {
-        val sb = StringBuilder("\n### 🔗 연관 객체 정밀 분석 ###\n")
-
-        psiClass.allFields.distinctBy { it.name }.forEach { field ->
-            // [중요] 필드가 많을 경우 UI 프리징 방지
-            ProgressManager.checkCanceled()
-
-            val refClass = (field.type as? PsiClassType)?.resolve()
-            if (refClass != null && isProjectClass(refClass)) {
-                val tag = if (isCloseableType(refClass)) "[⚠️ Closeable]" else "[일반]"
-                sb.append("- ${refClass.name} (from ${field.containingClass?.name}) $tag\n")
-
-                if (isDeepScan) {
-                    refClass.allMethods.forEach { method ->
-                        ProgressManager.checkCanceled()
-                        if (isCleanupMethod(method.name)) {
-                            sb.append("  > 해제 후보: ${method.name}()\n")
-                        }
+        scope.launch {
+            val fullResponse = StringBuilder()
+            try {
+                OllamaManager.request(
+                    model = model,
+                    systemPrompt = if (isDeepScan) PromptValues.PHASE_1_12B_SYSTEM_PROMPT else PromptValues.PHASE_1_4B_SYSTEM_PROMPT,
+                    userPrompt = "분석할 클래스 요약본:\n$summary",
+                    useJson = true,
+                    onChunkReceive = { chunk ->
+                        fullResponse.append(chunk)
+                        postChunk(".")
                     }
+                )
+
+                val jsonResult = robustExtractJson(fullResponse.toString())
+                val rootObject = JsonParser.parseString(jsonResult).asJsonObject
+
+                val thought = rootObject.get("thought")?.asString ?: ""
+                postChunk("\n\n🕵️ 제 생각은...\n $thought\n")
+
+                val suspects = rootObject.getAsJsonArray("suspects")
+                if (suspects == null || suspects.size() == 0) {
+                    postChunk("\n✅ 특이사항이 발견되지 않았습니다...\n")
+                    return@launch
+                }
+
+                withContext(Dispatchers.Default) {
+                    executePhase2(suspects)
+                }
+            } catch (e: Exception) {
+                postChunk("\n⚠️ 분석에 실패하였습니다... ${e.message}\n")
+            }
+        }
+    }
+
+    private suspend fun executePhase2(
+        suspects: JsonArray,
+        currentDepth: Int = 1,
+        accumulatedEvidence: StringBuilder = StringBuilder("### [Phase 2: Collected Evidence Summary]\n")
+    ) {
+        val element = withContext(Dispatchers.Main) { smartPointer?.element } ?: return
+        val project = element.project
+
+        if (currentDepth == 1) {
+            postChunk("\n📂 분석된 구조 기반으로 필요한 데이터를 수집하겠습니다...\n")
+        }
+
+        // 1. 현재 지목된 용의자들에 대해 PSI 채증 수행 (ReadAction 내에서 실행)
+        suspects.forEach { suspectElement ->
+            val suspect = suspectElement.asJsonObject
+            val name = suspect.get("name").asString
+            val type = suspect.get("request_type").asString
+            val reason = suspect.get("reason").asString
+
+            postChunk("📍 해당 데이터를 분석 해보겠습니다... $name\n")
+
+            val code = ReadAction.compute<String, Throwable> {
+                val psiClass = getPsiClass(element) ?: return@compute "Class not found"
+                when (type) {
+                    "METHOD_BODY" -> fetchMethodBody(psiClass, name)
+                    "FIELD_USAGES" -> fetchFieldUsages(psiClass, name, project)
+                    "CLASS_SUMMARY" -> fetchExternalClassSummary(name, project)
+                    else -> "Unknown request type"
                 }
             }
+
+            // 증거가 너무 길면 모델 컨텍스트 초과 방지를 위해 절단
+            val limit = if (isDeepScan) 2500 else 1000
+            val truncatedCode = if (code.length > limit) code.take(limit) + "\n...(중략)..." else code
+
+            accumulatedEvidence.append("\n--- Target: $name ($type) [Depth: $currentDepth] ---\n")
+            accumulatedEvidence.append("Reason: $reason\n$truncatedCode\n")
         }
-        sb.toString()
-    }
 
-    private fun isSuspiciousField(field: PsiField): Boolean {
-        val type = field.type.presentableText
-        val dangerousKeywords =
-            listOf("Context", "View", "Binding", "Disposable", "Job", "Handler", "Thread", "LiveData")
-        return field.hasModifierProperty(PsiModifier.STATIC) || dangerousKeywords.any { type.contains(it, true) }
-    }
+        // 2. 12B 모델이고 깊이 제한 내에 있다면 추가 수사 여부 결정
+        if (isDeepScan && currentDepth <= MAX_FOLLOW_UP_DEPTH) {
+            postChunk("\n🕵️ 추가 데이터가 필요할지 검토해보겠습니다...\n")
 
-    private fun cleanCodeForAi(text: String): String {
-        return text.lines()
-            .filter { line ->
-                val trimmed = line.trim()
-                !trimmed.startsWith("import ") && !trimmed.startsWith("package ") && trimmed.isNotEmpty()
+            val decision = checkFollowUpRequired(accumulatedEvidence.toString())
+
+            // 상태가 NEED_MORE이고 새로운 용의자가 있는 경우에만 재귀 호출
+            if (decision != null &&
+                decision.get("status")?.asString == "NEED_MORE" &&
+                decision.has("new_suspects") &&
+                decision.getAsJsonArray("new_suspects").size() > 0
+            ) {
+                val nextSuspects = decision.getAsJsonArray("new_suspects")
+                val thought = decision.get("thought")?.asString ?: "추가 단서 발견"
+                postChunk("\n🔍 추가 데이터가 필요하여 수집을 다시 시작하곘습니다... $thought\n")
+
+                executePhase2(nextSuspects, currentDepth + 1, accumulatedEvidence)
+                return
+            } else {
+                postChunk("필요 없을 것 같습니다...\n")
             }
-            .joinToString("\n")
-            .take(30000)
-    }
-
-    private fun isCloseableType(cls: PsiClass) =
-        InheritanceUtil.isInheritor(cls, "java.io.Closeable") || InheritanceUtil.isInheritor(
-            cls,
-            "java.lang.AutoCloseable"
-        )
-
-    private fun isCleanupMethod(name: String) =
-        listOf("close", "release", "unregister", "dispose", "cancel", "recycle", "remove", "clear", "stop").any {
-            name.contains(it, ignoreCase = true)
         }
 
-    private fun isProjectClass(cls: PsiClass): Boolean {
-        val vFile = cls.containingFile?.originalFile?.virtualFile
-            ?: cls.containingFile?.virtualFile
-            ?: return false
-        val index = ProjectFileIndex.getInstance(cls.project)
-        return index.isInSourceContent(vFile)
+        // 3. 더 이상 파볼 곳이 없거나 최대 깊이에 도달하면 최종 판결(Phase 3)로 이동
+        executePhase3(accumulatedEvidence.toString())
+    }
+
+    private suspend fun checkFollowUpRequired(currentEvidence: String): JsonObject? {
+        // 응답 완료 대기를 위한 Deferred
+        val deferred = CompletableDeferred<String>()
+        return try {
+            // 비동기 호출
+            OllamaManager.request(
+                model = model,
+                systemPrompt = "You are a lead forensic engineer. Think step-by-step. Response must be JSON.",
+                userPrompt = PromptValues.getFollowUpPrompt(currentEvidence),
+                useJson = true,
+                onChunkReceive = { postChunk(".") },
+                onComplete = { result -> deferred.complete(result) }
+            )
+
+            // 응답이 올 때까지 최대 120초 대기
+            val finalResult = withTimeoutOrNull(120000) { deferred.await() } ?: return null
+
+            val json = robustExtractJson(finalResult)
+            val root = JsonParser.parseString(json).asJsonObject
+
+            // 데이터 보정 (status가 소문자로 올 경우 대비)
+            if (root.has("status")) {
+                root.addProperty("status", root.get("status").asString.uppercase())
+            }
+
+            root
+        } catch (e: Exception) {
+            postChunk("⚠️ Follow-up 판단 실패했습니다... ${e.message}")
+            null // 에러 시 추가 수사 없이 종료
+        }
+    }
+
+    private fun executePhase3(evidenceBundle: String) {
+        postChunk("\n⚖️ 최종 판결 도출 중 입니다...\n")
+
+        scope.launch {
+            val finalReport = StringBuilder()
+            try {
+                OllamaManager.request(
+                    model = model,
+                    systemPrompt = if (isDeepScan) PromptValues.PHASE_3_12B_SYSTEM_PROMPT else PromptValues.PHASE_3_4B_SYSTEM_PROMPT,
+                    userPrompt = "수집된 증거:\n$evidenceBundle\n최종 판결을 내려줘.",
+                    useJson = true,
+                    onChunkReceive = { chunk ->
+                        finalReport.append(chunk)
+                        postChunk(".")
+                    }
+                )
+
+                val jsonReport = robustExtractJson(finalReport.toString())
+                val report = JsonParser.parseString(jsonReport).asJsonObject
+                val isLeak = report.get("is_leak").asBoolean
+                val severity = report.get("severity")?.asString ?: "UNKNOWN"
+                val summary = report.get("summary")?.asString ?: ""
+                val description = report.get("description")?.asString ?: ""
+                val fixCode = report.get("fix_code")?.asString ?: ""
+                val advice = report.get("advice")?.asString ?: ""
+                // 1. 타이틀 및 상태
+                val statusIcon = if (isLeak) "🚨" else "✅"
+                postChunk("\n\n$statusIcon **[분석 종료] ${if (isLeak) "메모리 릭 탐지되었습니다" else "안전합니다"}**")
+                postChunk("\n------------------------------------------")
+
+                // 2. 요약 및 위험도 (릭일 때만 강조)
+                if (isLeak) {
+                    postChunk("\n📌 **요약**: $summary")
+                    postChunk("\n🔥 **위험도**: $severity")
+                }
+
+                // 3. 상세 이유 (Description)
+                postChunk("\n\n📖 **상세 수사 기록**")
+                postChunk("\n$description")
+
+                // 4. 수정 코드 (Fix Code) - 릭일 때만 출력하거나, 개선안으로 출력
+                if (fixCode.isNotBlank()) {
+                    postChunk("\n\n🛠️ **Leaker 제안**")
+                    postChunk("\n```\n$fixCode\n```")
+                }
+
+                // 5. 마지막 조언
+                postChunk("\n\n💡 **조언**")
+                postChunk("\n$advice")
+                postChunk("\n------------------------------------------")
+            } catch (e: Exception) {
+                postChunk("\n\n⚠️ 최종 리포트 파싱 중 에러가 발생했습니다... ${e.message}")
+            }
+        }
+    }
+
+    // --- [보조 유틸리티] ---
+
+    private fun getPsiClass(element: PsiElement): PsiClass? {
+        return when (element) {
+            is KtClass -> element.toLightClass()
+            is PsiClass -> element
+            else -> null
+        }
+    }
+
+    private fun robustExtractJson(raw: String): String {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        val start = cleaned.indexOf("{")
+        val end = cleaned.lastIndexOf("}")
+        return if (start != -1 && end != -1) cleaned.substring(start, end + 1) else cleaned
+    }
+
+    // --- [채집 도구 함수들 (ReadAction 내에서 실행됨을 전제)] ---
+
+    private fun fetchMethodBody(psiClass: PsiClass, methodName: String): String {
+        val method = psiClass.findMethodsByName(methodName, false).firstOrNull()
+        return method?.text ?: "Method '$methodName' not found."
+    }
+
+    private fun fetchFieldUsages(psiClass: PsiClass, fieldName: String, project: Project): String {
+        val field = psiClass.findFieldByName(fieldName, false) ?: return "Field '$fieldName' not found."
+        val containingFile = psiClass.containingFile ?: return "File not found."
+
+        val usagesList = mutableListOf<String>()
+        val doc = PsiDocumentManager.getInstance(project).getDocument(containingFile)
+
+        // 1. 검색 쿼리 생성
+        val query = ReferencesSearch.search(field, GlobalSearchScope.fileScope(containingFile))
+
+        // 2. 이터레이터를 사용하여 수동 제어 (가장 에러 없는 방식)
+        val iterator = query.iterator()
+        while (iterator.hasNext() && usagesList.size < 5) {
+            val usage = iterator.next()
+            val offset = usage.element.textOffset
+            val lineNum = doc?.getLineNumber(offset)?.plus(1) ?: "?"
+
+            // 코드 문맥 추출 및 정리
+            val context = usage.element.parent.text.replace("\n", " ").trim()
+            val truncatedContext = if (context.length > 100) context.take(100) + "..." else context
+
+            usagesList.add("[Line $lineNum] $truncatedContext")
+        }
+
+        return if (usagesList.isEmpty()) "No usages found." else usagesList.joinToString("\n")
+    }
+
+    private fun fetchExternalClassSummary(className: String, project: Project): String {
+        val scope = GlobalSearchScope.projectScope(project)
+        val vFiles = FilenameIndex.getVirtualFilesByName("$className.kt", scope)
+            .plus(FilenameIndex.getVirtualFilesByName("$className.java", scope))
+
+        val vFile = vFiles.firstOrNull() ?: return "File not found."
+        val psiFile = PsiManager.getInstance(project).findFile(vFile) ?: return "Cannot read file."
+        val targetClass = PsiTreeUtil.findChildOfAnyType(psiFile, KtClass::class.java, PsiClass::class.java)
+
+        return if (targetClass != null) summaryGenerator.generate(targetClass) else "Class not found."
     }
 }
