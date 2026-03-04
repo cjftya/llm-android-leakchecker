@@ -132,7 +132,8 @@ class MyToolWindowFactory : ToolWindowFactory {
                 responseArea.append(chunk)
 
                 // 분석 종료 문구가 포함되어 있으면 UI 복구
-                if (chunk.contains("[분석 종료]") || chunk.contains("분석을 종료합니다")) {
+                if (chunk.contains("분석 종료") || chunk.contains("분석을 종료합니다") ||
+                    chunk.contains("실패")) {
                     ApplicationManager.getApplication().invokeLater {
                         inputField.isEnabled = true
                         progressBar.isVisible = false

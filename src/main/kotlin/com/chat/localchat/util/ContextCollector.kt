@@ -1,6 +1,5 @@
 package com.chat.localchat.util
 
-import com.chat.localchat.util.OllamaManager
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -26,7 +25,7 @@ class ContextCollector(val model: String) {
     private var chunkOutputListener: Consumer<String>? = null
     private val investigatedTargets = mutableSetOf<String>()
 
-    // [보완] SupervisorJob을 사용하여 개별 수사 작업 실패가 스코프 전체를 죽이지 않도록 설정
+    // SupervisorJob을 사용하여 개별 수사 작업 실패가 스코프 전체를 죽이지 않도록 설정
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     // PSI 엘리먼트를 안전하게 보관하기 위한 스마트 포인터
@@ -66,7 +65,7 @@ class ContextCollector(val model: String) {
             try {
                 OllamaManager.request(
                     model = model,
-                    systemPrompt = if (isDeepScan) PromptValues.PHASE_1_12B_SYSTEM_PROMPT else PromptValues.PHASE_1_4B_SYSTEM_PROMPT,
+                    systemPrompt = PromptValues.getPhase1SystemPrompt(isDeepScan),
                     userPrompt = "분석할 클래스 요약본:\n$summary",
                     useJson = true,
                     onChunkReceive = { chunk ->
@@ -140,8 +139,12 @@ class ContextCollector(val model: String) {
                 }
             }
 
-            val limit = if (isDeepScan) 15000 else 6000
-
+            val deepScanLimit = when (currentDepth) {
+                1 -> 12000
+                2 -> 8000
+                else -> 5000
+            }
+            val limit = if (isDeepScan) deepScanLimit else 5000
             val truncatedCode = if (code.length > limit) {
                 // 앞부분 40%(선언/초기화), 뒷부분 60%(해제 로직) 비율로 수집
                 val headLimit = (limit * 0.4).toInt()
@@ -181,7 +184,12 @@ class ContextCollector(val model: String) {
                 }
 
                 if (validNextStep.size() > 0) {
+                    val thought = decision.get("thought")?.asString ?: ""
+                    if (thought.isNotEmpty()) {
+                        postChunk("\n추가 데이터에 대한 제 의견은...\n$thought\n\n이에 따라")
+                    }
                     postChunk("\n🔍 추가 데이터가 필요하여 수집을 다시 시작하곘습니다...\n")
+                    postChunk("\n...\n")
                     executePhase2(validNextStep, currentDepth + 1, accumulatedEvidence)
                     return
                 } else {
@@ -236,7 +244,7 @@ class ContextCollector(val model: String) {
             try {
                 OllamaManager.request(
                     model = model,
-                    systemPrompt = if (isDeepScan) PromptValues.PHASE_3_12B_SYSTEM_PROMPT else PromptValues.PHASE_3_4B_SYSTEM_PROMPT,
+                    systemPrompt = PromptValues.getPhase3SystemPrompt(isDeepScan),
                     userPrompt = "수집된 증거:\n$evidenceBundle\n최종 판결을 내려줘.",
                     useJson = true,
                     onChunkReceive = { chunk ->
@@ -279,7 +287,7 @@ class ContextCollector(val model: String) {
                 postChunk("\n$advice")
                 postChunk("\n------------------------------------------")
             } catch (e: Exception) {
-                postChunk("\n\n⚠️ 최종 리포트 파싱 중 에러가 발생했습니다... ${e.message}")
+                postChunk("\n\n⚠️ 분석 레포트를 작성 중 실패했습니다... ${e.message}")
             }
         }
     }
@@ -323,18 +331,37 @@ class ContextCollector(val model: String) {
         // 1. 검색 쿼리 생성
         val query = ReferencesSearch.search(field, GlobalSearchScope.fileScope(containingFile))
 
-        // 2. 이터레이터를 사용하여 수동 제어 (가장 에러 없는 방식)
+        // 2. 수사 체급에 따른 리밋 설정
+        val maxUsages = if (isDeepScan) 10 else 5 // 12B는 더 많은 사용처를 보고 판단할 능력이 있음
+        val charLimit = if (isDeepScan) 1000 else 400
+
         val iterator = query.iterator()
-        while (iterator.hasNext() && usagesList.size < 5) {
+        while (iterator.hasNext() && usagesList.size < maxUsages) {
             val usage = iterator.next()
             val offset = usage.element.textOffset
             val lineNum = doc?.getLineNumber(offset)?.plus(1) ?: "?"
 
-            // 코드 문맥 추출 및 정리
-            val context = usage.element.parent.text.replace("\n", " ").trim()
-            val truncatedContext = if (context.length > 100) context.take(100) + "..." else context
+            // 부모 요소의 전체 텍스트 추출 (보통 문장 단위)
+            val parent = usage.element.parent
+            val rawContext = parent.text.trim()
 
-            usagesList.add("[Line $lineNum] $truncatedContext")
+            // 모델 체급별 문맥 최적화
+            val cleanContext = if (isDeepScan) {
+                // 12B: 구조적 분석을 위해 줄바꿈을 어느 정도 유지하되, 과도한 공백만 정리
+                rawContext.split("\n").joinToString("\n") { it.trimEnd() }
+            } else {
+                // 4B: 빠른 패턴 매칭을 위해 한 줄로 압축
+                rawContext.replace(Regex("\\s+"), " ")
+            }
+
+            // 글자 수 제한 적용
+            val finalContext = if (cleanContext.length > charLimit) {
+                cleanContext.take(charLimit) + "..."
+            } else {
+                cleanContext
+            }
+
+            usagesList.add("[Line $lineNum] $finalContext")
         }
 
         return if (usagesList.isEmpty()) "No usages found." else usagesList.joinToString("\n")
